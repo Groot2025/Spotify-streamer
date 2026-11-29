@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sync Room</title>
+<style>
+  :root { --bg:#171a26; --card:#232838; --ink:#eef0f8; --mute:#9aa1b8; --accent:#f0b94a; --line:#343a50; color-scheme:dark; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink); font:16px/1.5 "DM Sans",system-ui,sans-serif; display:grid; place-items:center; padding:20px; }
+  main { width:100%; max-width:420px; }
+  h1 { font-size:28px; margin:0 0 4px; letter-spacing:-.02em; }
+  p.sub { color:var(--mute); margin:0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:14px; }
+  button { font:inherit; font-weight:600; width:100%; padding:13px; border-radius:10px; border:0; background:var(--accent); color:#1a1405; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--ink); border:1px solid var(--line); margin-top:10px; }
+  input { font:inherit; width:100%; padding:13px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); text-transform:uppercase; letter-spacing:.2em; text-align:center; margin-bottom:10px; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .code { font-size:44px; font-weight:700; letter-spacing:.18em; text-align:center; margin:6px 0; }
+  .np { display:flex; gap:14px; align-items:center; }
+  .np img { width:72px; height:72px; border-radius:8px; background:var(--line); object-fit:cover; }
+  .np b { display:block; } .np span { color:var(--mute); font-size:14px; }
+  .status { color:var(--mute); font-size:14px; text-align:center; margin-top:8px; min-height:21px; }
+  .err { color:#ff8f8f; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sync Room</h1>
+  <p class="sub" id="sub">Listen to the same song, together.</p>
+
+  <section id="home" class="card" hidden>
+    <button id="hostBtn">Host a room</button>
+    <p class="sub" style="margin:14px 0 8px">or join one</p>
+    <input id="codeIn" maxlength="4" placeholder="CODE" autocomplete="off">
+    <button class="ghost" id="joinBtn" style="margin-top:0">Join room</button>
+  </section>
+
+  <section id="host" class="card" hidden>
+    <div class="sub" style="margin:0;text-align:center">Room code</div>
+    <div class="code" id="hostCode"></div>
+    <div class="status" id="hostStatus">Open Spotify on any device and play a song.</div>
+  </section>
+
+  <section id="follow" class="card" hidden>
+    <button id="startBtn">Tap to start listening</button>
+  </section>
+
+  <section id="np" class="card np" hidden>
+    <img id="art" alt="">
+    <div><b id="title">Waiting for host…</b><span id="artist"></span></div>
+  </section>
+
+  <div class="status" id="msg"></div>
+  <button class="ghost" id="leave" hidden>Leave room</button>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const SCOPES = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state';
+const REDIRECT = location.origin + '/';
+let CLIENT_ID = '';
+let ws, offset = 0, player, deviceId, role, room, pollTimer, pingTimer, lastState = null, applying = false;
+
+const show = (...ids) => ['home','host','follow','np'].forEach(i => $(i).hidden = !ids.includes(i));
+const say = (t, err) => { $('msg').textContent = t; $('msg').className = 'status' + (err ? ' err' : ''); };
+
+/* ---------- Spotify auth (PKCE, no secret needed) ---------- */
+const rand = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n))).map(b => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+
+async function login(nextRole, nextRoom) {
+  const verifier = rand(64);
+  const challenge = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  sessionStorage.setItem('verifier', verifier);
+  sessionStorage.setItem('intent', JSON.stringify({ role: nextRole, room: nextRoom }));
+  location = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: CLIENT_ID, response_type: 'code', redirect_uri: REDIRECT,
+    scope: SCOPES, code_challenge_method: 'S256', code_challenge: challenge });
+}
+
+async function tokenRequest(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }) });
+  if (!r.ok) throw new Error('Spotify login failed');
+  const d = await r.json();
+  localStorage.setItem('tok', JSON.stringify({
+    access: d.access_token, refresh: d.refresh_token || JSON.parse(localStorage.getItem('tok') || '{}').refresh,
+    exp: Date.now() + d.expires_in * 1000 - 60000 }));
+}
+
+async function token() {
+  let t = JSON.parse(localStorage.getItem('tok') || 'null');
+  if (!t) return null;
+  if (Date.now() > t.exp) {
+    await tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refresh });
+    t = JSON.parse(localStorage.getItem('tok'));
+  }
+  return t.access;
+}
+
+async function api(path, opts = {}) {
+  return fetch('https://api.spotify.com/v1' + path, { ...opts,
+    headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' } });
+}
+
+/* ---------- Room connection ---------- */
+function connect(code, asRole) {
+  role = asRole;
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'join', room: code, role: asRole }));
+    const ping = () => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'ping', c: Date.now() }));
+    ping(); pingTimer = setInterval(ping, 10000);
+  };
+  ws.onclose = () => { if (room) say('Connection lost. Reload to rejoin.', true); };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'pong') { offset = m.s - (m.c + Date.now()) / 2; }
+    if (m.type === 'error') { say(m.msg, true); room = null; localStorage.removeItem('last'); show('home'); }
+    if (m.type === 'joined') { room = m.room; localStorage.setItem('last', JSON.stringify({ role, room })); }
+    if (m.type === 'listeners' && role === 'host') $('hostStatus').textContent = (m.n - 1) + ' listening with you';
+    if (m.type === 'state') { lastState = m; showTrack(m); if (player) applyState(); }
+  };
+}
+
+function showTrack(m) {
+  $('np').hidden = false; $('title').textContent = m.name || 'Playing'; $('artist').textContent = m.artist || '';
+  $('art').src = m.art || '';
+}
+
+/* ---------- Host: read playback from any Spotify app and broadcast ---------- */
+function startHost() {
+  const code = rand(4).toUpperCase().replace(/[01OI]/g, 'X');
+  show('host'); $('hostCode').textContent = code; $('leave').hidden = false;
+  connect(code, 'host');
+  pollTimer = setInterval(async () => {
+    try {
+      const r = await api('/me/player');
+      if (r.status !== 200) return;
+      const p = await r.json();
+      if (!p.item || ws.readyState !== 1) return;
+      const m = { type: 'state', uri: p.item.uri, pos: p.progress_ms, playing: p.is_playing, t: Date.now() + offset,
+        name: p.item.name, artist: p.item.artists.map(a => a.name).join(', '), art: p.item.album.images[1]?.url };
+      showTrack(m); ws.send(JSON.stringify(m));
+    } catch (e) { say(e.message, true); }
+  }, 1000);
+}
+
+/* ---------- Follower: Web Playback SDK + sync ---------- */
+function startFollower(code) {
+  show('follow'); $('leave').hidden = false;
+  connect(code, 'follower');
+  window.onSpotifyWebPlaybackSDKReady = async () => {
+    player = new Spotify.Player({ name: 'Sync Room', volume: 0.8, getOAuthToken: async (cb) => cb(await token()) });
+    player.addListener('ready', ({ device_id }) => { deviceId = device_id; say('Ready. Tap to start listening.'); });
+    player.addListener('authentication_error', () => say('Spotify login expired. Reload and join again.', true));
+    player.addListener('account_error', () => say('Spotify Premium is required to listen.', true));
+    player.addListener('initialization_error', () => say('This browser can\'t play Spotify. Use a laptop or Android Chrome.', true));
+    player.connect();
+  };
+  const s = document.createElement('script'); s.src = 'https://sdk.scdn.co/spotify-player.js'; document.body.appendChild(s);
+}
+
+$('startBtn').onclick = async () => {
+  if (!deviceId) return say('Player is still loading, try again.', true);
+  await player.activateElement();
+  $('follow').hidden = true; say('');
+  applyState(true);
+  setInterval(() => applyState(), 2000);
+};
+
+async function applyState(force) {
+  if (!lastState || !deviceId || applying || $('follow').hidden === false) return;
+  applying = true;
+  try {
+    const m = lastState;
+    const target = m.pos + (m.playing ? Date.now() + offset - m.t : 0);
+    const cur = await player.getCurrentState();
+    const curUri = cur?.track_window?.current_track?.uri;
+    if (curUri !== m.uri) {
+      await api('/me/player/play?device_id=' + deviceId, { method: 'PUT', body: JSON.stringify({ uris: [m.uri], position_ms: Math.max(0, Math.round(target)) }) });
+      if (!m.playing) setTimeout(() => player.pause(), 800);
+    } else if (cur.paused === m.playing) {
+      m.playing ? await player.resume() : await player.pause();
+      if (m.playing) await player.seek(Math.round(target));
+    } else if (m.playing && Math.abs(cur.position - target) > 1200) {
+      await player.seek(Math.round(target));
+    }
+  } catch (e) { console.error(e); }
+  applying = false;
+}
+
+/* ---------- Boot ---------- */
+$('hostBtn').onclick = () => login('host');
+$('joinBtn').onclick = () => {
+  const c = $('codeIn').value.trim().toUpperCase();
+  if (c.length !== 4) return say('Enter the 4-character room code.', true);
+  login('follower', c);
+};
+$('leave').onclick = () => { localStorage.removeItem('last'); location = '/'; };
+
+(async () => {
+  CLIENT_ID = (await (await fetch('/config')).json()).clientId;
+  if (!CLIENT_ID) return say('Server is missing SPOTIFY_CLIENT_ID.', true);
+  const params = new URLSearchParams(location.search);
+  try {
+    if (params.get('code')) {
+      await tokenRequest({ grant_type: 'authorization_code', code: params.get('code'), redirect_uri: REDIRECT, code_verifier: sessionStorage.getItem('verifier') });
+      const intent = JSON.parse(sessionStorage.getItem('intent') || '{}');
+      history.replaceState({}, '', '/');
+      return intent.role === 'host' ? startHost() : startFollower(intent.room);
+    }
+  } catch (e) { say(e.message, true); }
+  show('home');
+})();
+</script>
+</body>
+</html>
